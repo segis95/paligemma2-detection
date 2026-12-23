@@ -1,4 +1,11 @@
+import sys
 import traceback
+from pathlib import Path
+
+# The scripts are launched by path, so the repo root has to be importable.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 import torch.nn.functional as F
 import re
@@ -10,7 +17,6 @@ from peft import PeftModel
 import yaml
 from ultralytics.utils.plotting import Annotator
 from inference.paligemma_coco_benchmark import PaliGemmaCocoPredictor
-from pathlib import Path
 from tqdm import tqdm
 from accelerate import PartialState
 from accelerate.logging import get_logger
@@ -52,6 +58,13 @@ if "RUN_TIMESTAMP" not in os.environ:
     os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "1"
 
 
+# PaliGemmaProcessor appends its own newline, so this prompt ends with the "\n\n" token.
+# The adapter was trained with that ending: do not remove the newline
+# unless the adapter is retrained (see also training/data_pipeline.py).
+CLOSED_SET_PROMPT = "<image>detect all classes\n"
+DOUBLE_NEWLINE_TOKEN_ID = 109
+
+
 class PositionBasedTokenFilter(LogitsProcessor):
     def __init__(self, prefix_len):
         self.prefix_len = prefix_len
@@ -86,7 +99,7 @@ class RestrictedPredictor:
     def __init__(self, model, processor, partial_state: PartialState | None = None):
         self.model = model
         self.processor = processor
-        self.prompt = "<image>detect all classes\n"
+        self.prompt = CLOSED_SET_PROMPT
         self.distributed_state = partial_state or PartialState()
         self.new_tokens = 256
         self.noise_token = 87
@@ -107,6 +120,13 @@ class RestrictedPredictor:
             .to(torch.bfloat16)
             .to(self.distributed_state.device)
         )
+
+        last_tokens = model_inputs["input_ids"][:, -1]
+        if not (last_tokens == DOUBLE_NEWLINE_TOKEN_ID).all():
+            raise ValueError(
+                "The adapter expects prompts ending with token "
+                f"{DOUBLE_NEWLINE_TOKEN_ID}, got {last_tokens.unique().tolist()}."
+            )
 
         input_len = model_inputs["input_ids"].shape[-1]
 

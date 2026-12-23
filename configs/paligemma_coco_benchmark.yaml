@@ -6,7 +6,8 @@ generation:
   do_sample: False
   max_new_tokens: 256
   max_input_length: null # 1200 valid option for 10b-448; may be useful with torch.compile(model, dynamic=False)
-  batch_size: 40
+  batch_size: 40 # (image, prompt) pairs; a batch may span several images
+  # Boxes change slightly with the batch size (bf16 rounding): keep it the same in runs to compare.
 
 coco:
   # A parsed prediction label may contain multiple tokens. This parameter tells how to aggregate their scores:
@@ -18,10 +19,18 @@ coco:
   # min: (p1, p2, ..., pn) -> min(p1, p2, ..., pn)
   score_aggregation_mode: "product_norm"
   # determines how many of 80 COCO classes are processed in a one PaliGemma call
-  # prompt <- '<image>detect class#1 ; class#2 ; ... class#{classes_per_call}\n'
+  # prompt <- '<image>detect class#1 ; class#2 ; ... class#{classes_per_call}' (the processor appends the newline)
   classes_per_call: 10
   path_to_images: "/path/to/coco/val2017/"
   json_annotations: "/path/to/coco/annotations/annotations/instances_val2017.json"
+  # JSON list of image ids to run on, relative to the repo root; null: all annotated images
+  # e.g. assets/image_lists/val2017_500_seed0.json
+  images_ids_file: null
+
+output:
+  # Relative to the hydra run folder, which is new for every run.
+  # Use an absolute path to be able to resume an interrupted run.
+  predictions_folder: "predictions"
 
 hydra:
   job:

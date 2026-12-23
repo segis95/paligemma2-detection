@@ -7,18 +7,20 @@ import datetime
 import warnings
 from functools import partial
 from typing import Callable
-import tempfile
-import glob
-import time
+import subprocess
+import sys
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
+import transformers
 import yaml
 from PIL import Image
 from tqdm import tqdm
 from transformers import (
+    LogitsProcessor,
+    LogitsProcessorList,
     PaliGemmaForConditionalGeneration,
     PaliGemmaProcessor,
 )
@@ -36,7 +38,18 @@ from ultralytics.utils.nms import TorchNMS
 from pycocotools.coco import COCO
 from pycocotools.cocoeval import COCOeval
 
+# The scripts are launched by path, so the repo root has to be importable.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from inference.detection_metrics import evaluate_detections, format_metrics
+
 logger = get_logger(__name__)
+
+# PaliGemma prompts end with exactly one newline. PaliGemmaProcessor appends it,
+# so a prompt that already ends with "\n" would end with the "\n\n" token (109).
+NEWLINE_TOKEN_ID = 108
 
 
 def get_synced_timestamp():
@@ -60,6 +73,20 @@ if "RUN_TIMESTAMP" not in os.environ:
     os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "1"
 
 
+class GreedyProbabilityRecorder(LogitsProcessor):
+    """
+    Keeps only the probability of each greedily chosen token. Storing the scores of
+    the whole 257k vocabulary for every step takes several GB for large batches.
+    """
+
+    def __init__(self):
+        self.probabilities = []
+
+    def __call__(self, input_ids, scores):
+        self.probabilities.append(torch.softmax(scores.float(), dim=-1).amax(dim=-1))
+        return scores
+
+
 class PaliGemmaCocoPredictor:
     def __init__(
         self,
@@ -75,6 +102,7 @@ class PaliGemmaCocoPredictor:
         use_flash_attention=False,
     ):
         self.distributed_state = distributed_state
+        self.model_path = model_path
         self.model, self.processor = self._load_model(model_path, use_flash_attention)
         self.max_new_tokens = max_new_tokens
         self.do_sample = do_sample
@@ -137,15 +165,26 @@ class PaliGemmaCocoPredictor:
     def _decode_string_extract_scores(
         self, new_tokens_generated: np.array, probabilities: np.array
     ):
+        """
+        probabilities: for each generated token either the whole distribution
+        or just the probability of that token.
+        """
+        probabilities = np.asarray(probabilities)
+        has_distributions = probabilities.ndim == 2
+
         decoded_strings = []
         decoded_scores = []
         string_position = 0
         kept_token_id = 0
         string_pos2kept_token_id = {}
 
-        if self.verbose and not all(
-            np.allclose(np.max(probas), probas[token])
-            for token, probas in zip(new_tokens_generated, probabilities)
+        if (
+            self.verbose
+            and has_distributions
+            and not all(
+                np.allclose(np.max(probas), probas[token])
+                for token, probas in zip(new_tokens_generated, probabilities)
+            )
         ):
             logger.debug(
                 "Non argmax generation detected\n"
@@ -160,7 +199,8 @@ class PaliGemmaCocoPredictor:
                 continue
 
             decoded_strings.append(s)
-            decoded_scores.append(probas[token].item())
+            probability = probas[token] if has_distributions else probas
+            decoded_scores.append(probability.item())
 
             for sp in range(string_position, string_position + len(s)):
                 string_pos2kept_token_id[sp] = kept_token_id
@@ -211,7 +251,8 @@ class PaliGemmaCocoPredictor:
 
         Args:
             new_tokens_generated (np.ndarray): Generated tokens excluding context.
-            logits_generated (np.ndarray): Generated logits for each token.
+            prob_distribution_generated (np.ndarray): For each token, its distribution
+                (2D) or the probability of the generated token (1D).
             original_image_shapes (tuple): Original image shapes.
 
         Returns list of parsed bboxes, labels and scores.
@@ -280,10 +321,11 @@ class PaliGemmaCocoPredictor:
         self,
         batch_images: list,
         batch_prompts: list,
-        original_image_shapes: tuple,
+        original_image_shapes: list[tuple],
     ):
         """
-        Runs generation on batch, parses and returns bboxes, labels and scores.
+        Runs generation on batch. Returns a list of parsed bboxes, labels and scores
+        for each (image, prompt) pair.
         """
 
         model_inputs = (
@@ -299,7 +341,15 @@ class PaliGemmaCocoPredictor:
             .to(self.distributed_state.device)
         )
 
+        last_tokens = model_inputs["input_ids"][:, -1]
+        if not (last_tokens == NEWLINE_TOKEN_ID).all():
+            raise ValueError(
+                "Every prompt must end with a single newline token "
+                f"({NEWLINE_TOKEN_ID}), got {last_tokens.unique().tolist()}."
+            )
+
         input_len = model_inputs["input_ids"].shape[-1]
+        recorder = GreedyProbabilityRecorder()
 
         with torch.inference_mode():
             generation = self.model.generate(
@@ -307,25 +357,66 @@ class PaliGemmaCocoPredictor:
                 max_new_tokens=self.max_new_tokens,
                 do_sample=self.do_sample,
                 return_dict_in_generate=True,
-                output_scores=True,
-            )
-        results = []
-        for pos_id in range(len(batch_images)):
-            new_tokens_generated = (
-                generation.sequences[pos_id][input_len:].detach().cpu().numpy().tolist()
-            )
-            logits_generated = torch.stack([x[pos_id] for x in generation.scores])
-            prob_distribution_generated = (
-                F.softmax(logits_generated, dim=-1).detach().cpu().numpy()
+                output_scores=self.do_sample,
+                logits_processor=(
+                    None if self.do_sample else LogitsProcessorList([recorder])
+                ),
             )
 
-            r = self._parse_predictions(
-                new_tokens_generated,
-                prob_distribution_generated,
+        new_tokens = generation.sequences[:, input_len:]
+        if self.do_sample:
+            probabilities = torch.stack(
+                [
+                    F.softmax(step, dim=-1).gather(1, new_tokens[:, [i]]).squeeze(1)
+                    for i, step in enumerate(generation.scores)
+                ],
+                dim=1,
+            )
+        else:
+            probabilities = torch.stack(recorder.probabilities, dim=1)
+
+        return [
+            self._parse_predictions(tokens, probas, shape)
+            for tokens, probas, shape in zip(
+                new_tokens.cpu().tolist(),
+                probabilities.float().cpu().numpy(),
                 original_image_shapes,
             )
-            if r:
-                results.extend(r)
+        ]
+
+    @staticmethod
+    def _build_prompt(classes: list[str]):
+        """No trailing newline: PaliGemmaProcessor appends it."""
+        return "<image>detect " + " ; ".join(classes)
+
+    def _split_classes(self, classes: list[str]):
+        return [
+            classes[i : i + self.classes_per_call]
+            for i in range(0, len(classes), self.classes_per_call)
+        ]
+
+    def detect_batch(self, images: list[Image.Image], classes: list[str]):
+        """
+        Forms all prompts for all images and processes them in batches,
+        which may span several images. Returns a list of predictions per image.
+        """
+        prompts = [self._build_prompt(split) for split in self._split_classes(classes)]
+        requests = [
+            (image_pos, prompt)
+            for image_pos in range(len(images))
+            for prompt in prompts
+        ]
+
+        results = [[] for _ in images]
+        for i in range(0, len(requests), self.batch_size):
+            batch = requests[i : i + self.batch_size]
+            batch_results = self._execute_batch(
+                [images[image_pos] for image_pos, _ in batch],
+                [prompt for _, prompt in batch],
+                [images[image_pos].size for image_pos, _ in batch],
+            )
+            for (image_pos, _), predictions in zip(batch, batch_results):
+                results[image_pos].extend(predictions)
 
         return results
 
@@ -352,41 +443,15 @@ class PaliGemmaCocoPredictor:
             )
         classes_to_detect = custom_classes if custom_classes else self.coco_classes
 
-        splits = [
-            classes_to_detect[i : i + self.classes_per_call]
-            for i in range(0, len(classes_to_detect), self.classes_per_call)
-        ]
-
-        results = []
-
-        batch_images = []
-        batch_prompts = []
-
-        for classes in splits:
-            batch_images.append(original_image)
-
-            joined_classes = " ; ".join(classes)
-            prompt = "<image>detect " + joined_classes + "\n"
-            batch_prompts.append(prompt)
-
-            if len(batch_images) == self.batch_size:
-                r = self._execute_batch(
-                    batch_images,
-                    batch_prompts,
-                    original_image.size,
-                )
-                results.extend(r)
-                batch_images.clear()
-                batch_prompts.clear()
-
-        if batch_images:
-            r = self._execute_batch(batch_images, batch_prompts, original_image.size)
-            results.extend(r)
+        results = self.detect_batch([original_image], classes_to_detect)[0]
 
         if not filter_coco_classes:
             return results
 
-        return [r for r in results if r[-1] in self.coco_class2id]
+        return self._keep_coco_classes(results)
+
+    def _keep_coco_classes(self, predictions: list):
+        return [p for p in predictions if p[-1] in self.coco_class2id]
 
     def _extract_detection_results_in_benchmark_format(
         self, predictions: list, image_id: int
@@ -440,93 +505,188 @@ class PaliGemmaCocoPredictor:
 
         return sorted(i2gt.keys())
 
+    def _run_config(self):
+        """
+        Everything that affects predictions. A run is resumed only if it matches.
+        The images are not a part of it: a run can be extended to more images.
+        """
+        return {
+            "model_path": str(self.model_path),
+            "classes_per_call": self.classes_per_call,
+            "first_prompt": self._build_prompt(
+                self._split_classes(self.coco_classes)[0]
+            ),
+            "last_prompt_token_id": NEWLINE_TOKEN_ID,
+            "max_new_tokens": self.max_new_tokens,
+            "do_sample": self.do_sample,
+            "score_aggregation_mode": self.score_aggregation_mode,
+            "batch_size": self.batch_size,  # bf16 rounding depends on it
+        }
+
+    def _save_or_check_run_config(self, config: dict, predictions_folder: Path):
+        config_path = predictions_folder / "run_config.json"
+
+        if config_path.exists():
+            saved = json.loads(config_path.read_text())
+            changed = {
+                key: (saved.get(key), value)
+                for key, value in config.items()
+                if saved.get(key) != value
+            }
+            if changed:
+                raise ValueError(
+                    f"{predictions_folder} holds a run with other settings "
+                    f"(saved, requested): {changed}. Use another output folder."
+                )
+            return
+
+        if self.distributed_state.is_main_process:
+            extra = {
+                "torch": torch.__version__,
+                "transformers": transformers.__version__,
+                "git_commit": _git_commit(),
+            }
+            # Other ranks may be looking for this file: it must appear complete.
+            temporary_path = config_path.with_suffix(".tmp")
+            temporary_path.write_text(json.dumps(config | extra, indent=2))
+            temporary_path.replace(config_path)
+
+    @staticmethod
+    def _load_rank_predictions(predictions_folder: Path):
+        """
+        Returns {image_id: predictions} from all ranks.
+        A line cut short by an interrupted run is ignored: its image is processed again.
+        """
+        predictions = {}
+        for path in sorted(predictions_folder.glob("predictions_rank_*.jsonl")):
+            for line in path.read_text().splitlines():
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                predictions[item["image_id"]] = item["predictions"]
+
+        return predictions
+
+    def _process_images(self, images_ids: list[int], path_to_images: Path):
+        """Returns {image_id: predictions in the benchmark format}."""
+        images = []
+        for image_id in images_ids:
+            with Image.open(path_to_images / f"{image_id:012d}.jpg") as image:
+                images.append(image.convert("RGB"))
+
+        return {
+            image_id: self._extract_detection_results_in_benchmark_format(
+                self._keep_coco_classes(predictions), image_id
+            )
+            for image_id, predictions in zip(
+                images_ids, self.detect_batch(images, self.coco_classes)
+            )
+        }
+
     def process_directory(
         self,
         path_to_images: Path | str,
         json_annotations: Path | str,
         predictions_folder=Path("predictions"),
         predictions_filename="all_predictions.json",
+        images_ids: list[int] | None = None,
     ):
         """
-        Spits images between ranks and runs predictions.
-        Images are expected to be in the RGB mode.
+        Splits images between ranks, runs predictions and calculates metrics.
+        Processes images_ids if given, otherwise all the annotated images.
+        Finished images are saved as the run goes and are skipped
+        when the run is restarted with the same predictions_folder,
+        also with a longer list of images.
         """
 
-        my_predictions = []
-        failed_images = []
-        images_ids_list = PaliGemmaCocoPredictor._parse_valid_image_ids(
-            json_annotations
+        path_to_images = Path(path_to_images)
+        predictions_folder = Path(predictions_folder)
+        annotated_ids = self._parse_valid_image_ids(json_annotations)
+
+        if images_ids is None:
+            images_ids = annotated_ids
+        images_ids = sorted(set(images_ids))
+        unknown_ids = set(images_ids) - set(annotated_ids)
+        if unknown_ids:
+            raise ValueError(f"Images without annotations: {sorted(unknown_ids)[:10]}")
+
+        predictions_folder.mkdir(parents=True, exist_ok=True)
+        self._save_or_check_run_config(self._run_config(), predictions_folder)
+
+        finished = self._load_rank_predictions(predictions_folder)
+        self.distributed_state.wait_for_everyone()  # nobody writes before all have read
+        if set(finished) - set(images_ids):
+            raise ValueError(
+                f"{predictions_folder} holds {len(finished)} images, some of them are "
+                "not in the requested list. A run can only be extended."
+            )
+        remaining = [image_id for image_id in images_ids if image_id not in finished]
+        logger.info(f"{len(remaining)} of {len(images_ids)} images left to process.")
+
+        predictions_path = predictions_folder / predictions_filename
+        metrics_path = predictions_folder / "metrics.json"
+        if remaining and self.distributed_state.is_main_process:
+            # results of the shorter run that is being extended
+            predictions_path.unlink(missing_ok=True)
+            metrics_path.unlink(missing_ok=True)
+
+        calls_per_image = len(self._split_classes(self.coco_classes))
+        images_per_step = max(1, self.batch_size // calls_per_image)
+        # Not split_between_processes: it repeats an item when ranks outnumber images.
+        images_ids_rank = remaining[
+            self.distributed_state.process_index :: self.distributed_state.num_processes
+        ]
+        rank_file_path = (
+            predictions_folder
+            / f"predictions_rank_{self.distributed_state.process_index}.jsonl"
         )
 
-        with self.distributed_state.split_between_processes(
-            images_ids_list
-        ) as images_ids_rank:
-            for image_id in tqdm(
-                images_ids_rank,
+        with open(rank_file_path, "a") as rank_file:
+            if rank_file.tell():
+                rank_file.write("\n")  # ends a line cut short by an interrupted run
+
+            for i in tqdm(
+                range(0, len(images_ids_rank), images_per_step),
                 "Processing images...",
                 disable=not self.distributed_state.is_main_process,
             ):
-
+                step_ids = images_ids_rank[i : i + images_per_step]
                 try:
-                    path_to_image = path_to_images / f"{image_id:012d}.jpg"
-                    original_image = Image.open(path_to_image)
-                    results = self.detect(original_image)
-                    my_predictions.extend(
-                        self._extract_detection_results_in_benchmark_format(
-                            results, image_id
-                        )
-                    )
+                    results = self._process_images(step_ids, path_to_images)
                 except Exception:
-                    tb_str = traceback.format_exc()
                     logger.error(
-                        f"Error processing image id: {image_id}\n{tb_str}",
+                        f"Error processing images {step_ids}\n{traceback.format_exc()}",
                         main_process_only=False,
                     )
-                    failed_images.append(image_id)
-                finally:
-                    original_image.close()
+                    continue
 
-        self._save_local_predictions_rank(my_predictions, predictions_folder)
-
-        if failed_images:
-            logger.warning(
-                f"Rank {self.distributed_state.local_process_index} "
-                f"failed to process {len(failed_images)} image(s): {failed_images}",
-                main_process_only=False,
-            )
+                for image_id, predictions in results.items():
+                    line = {"image_id": image_id, "predictions": predictions}
+                    rank_file.write(json.dumps(line) + "\n")
+                rank_file.flush()
 
         self.distributed_state.wait_for_everyone()
+
+        finished = self._load_rank_predictions(predictions_folder)
+        missing = [image_id for image_id in images_ids if image_id not in finished]
+        if missing:
+            raise RuntimeError(
+                f"{len(missing)} image(s) failed, no metrics calculated: {missing[:10]}. "
+                "Restart with the same output folder to process only these."
+            )
 
         if self.distributed_state.is_main_process:
-            self._collect_all_json_and_save(predictions_folder, predictions_filename)
+            with open(predictions_path, "w") as f:
+                json.dump([p for image_id in images_ids for p in finished[image_id]], f)
 
-            PaliGemmaCocoPredictor.calculate_coco_metrics(
-                json_annotations, predictions_folder / predictions_filename
+            metrics = self.calculate_coco_metrics(
+                json_annotations, predictions_path, images_ids=images_ids
             )
+            with open(metrics_path, "w") as f:
+                json.dump(metrics, f, indent=2)
 
         self.distributed_state.wait_for_everyone()
-
-    def _save_local_predictions_rank(
-        self, my_predictions: list, predictions_folder: Path
-    ):
-        os.makedirs(predictions_folder, exist_ok=True)
-        rank_file_path = (
-            predictions_folder
-            / f"predictions_rank_{self.distributed_state.process_index}.json"
-        )
-        with open(rank_file_path, "w") as f:
-            json.dump(my_predictions, f)
-
-    def _collect_all_json_and_save(
-        self, predictions_folder: Path, predictions_filename: Path | str
-    ):
-        all_predictions = []
-        for i in range(self.distributed_state.num_processes):
-            with open(predictions_folder / f"predictions_rank_{i}.json", "r") as f:
-                all_predictions.extend(json.load(f))
-
-        with open(predictions_folder / predictions_filename, "w") as f:
-            json.dump(all_predictions, f)
 
     @staticmethod
     def _appply_nms_benchmark_format(
@@ -613,28 +773,34 @@ class PaliGemmaCocoPredictor:
             iou_threshold=0.7,
             class_agnostic=False,
         ),
+        images_ids: list[int] | None = None,
     ):
+        """
+        Prints COCO metrics and the ones from detection_metrics, returns the latter.
+        images_ids: images to evaluate on, all the annotated ones by default.
+        """
         logger.info(
             f"Calculating COCO metrics. NMS: {nms_callable.keywords if nms_callable else ''}"
         )
 
         coco_gt = COCO(str(json_annotations))
 
+        if images_ids is None:
+            images_ids = PaliGemmaCocoPredictor._parse_valid_image_ids(json_annotations)
+
         if nms_callable is not None:
-            with tempfile.NamedTemporaryFile(mode="w+") as temp:
-
-                filtered_data = PaliGemmaCocoPredictor._appply_nms_benchmark_format(
-                    json_predictions, nms_callable
-                )
-
-                with open(temp.name, "w") as f:
-                    json.dump(filtered_data, f)
-
-                coco_pred = coco_gt.loadRes(temp.name)
+            predictions = PaliGemmaCocoPredictor._appply_nms_benchmark_format(
+                json_predictions, nms_callable
+            )
         else:
-            coco_pred = coco_gt.loadRes(str(json_predictions))
+            with open(json_predictions, "r") as f:
+                predictions = json.load(f)
+
+        metrics_extra = evaluate_detections(coco_gt, predictions, images_ids)
+        coco_pred = coco_gt.loadRes(predictions)
 
         coco_eval = COCOeval(coco_gt, coco_pred, iouType="bbox")
+        coco_eval.params.imgIds = sorted(images_ids)
         coco_eval.evaluate()
         coco_eval.accumulate()
         coco_eval.summarize()
@@ -663,6 +829,19 @@ class PaliGemmaCocoPredictor:
             result.append(f" {metric_name} = {value:.3f}")
 
         logger.info("\n".join(result))
+        logger.info(format_metrics(metrics_extra))
+
+        return metrics_extra
+
+
+def _git_commit():
+    result = subprocess.run(
+        ["git", "describe", "--always", "--dirty", "--abbrev=40"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip() or None
 
 
 def run_detection(
@@ -752,7 +931,17 @@ def main(cfg: DictConfig):
 
         path_to_images = Path(cfg.coco.path_to_images)
         json_annotations = Path(cfg.coco.json_annotations)
-        pg_predictor.process_directory(path_to_images, json_annotations)
+        images_ids = None
+        if cfg.coco.images_ids_file:
+            with open(to_absolute_path(cfg.coco.images_ids_file), "r") as f:
+                images_ids = json.load(f)
+
+        pg_predictor.process_directory(
+            path_to_images,
+            json_annotations,
+            predictions_folder=Path(cfg.output.predictions_folder),
+            images_ids=images_ids,
+        )
 
         # coco_img_example = "000000398742.jpg"
         # results, _ = run_detection(

@@ -345,6 +345,8 @@ class PreprocessActor:
         self.image_tokens_number = image_tokens_number
 
     def __call__(self, batch):
+        # The processor appends one more newline. The published adapter was trained this
+        # way: keep in sync with CLOSED_SET_PROMPT in the closed-set benchmark.
         prompt_instruct = "<image>detect all classes\n"
 
         images = []

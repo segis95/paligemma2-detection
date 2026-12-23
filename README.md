@@ -35,6 +35,27 @@ Configure Accelerate (GPUs, bf16 precision): ``accelerate config``
 1. Update paths in ``configs/paligemma_coco_benchmark.yaml``
 2. ``uv run --module accelerate.commands.launch inference/paligemma_coco_benchmark.py``
 
+Predictions, metrics and settings are saved to ``output.predictions_folder``. If it is an absolute path,
+an interrupted run continues when started again with the same settings,
+and a finished one can be extended to more images.
+
+To save compute, set ``coco.images_ids_file`` to ``assets/image_lists/val2017_500_seed0.json`` (500 random images).
+To run several values of ``classes_per_call`` on these images:
+
+``MODEL=/path/to/model IMAGES=/path/to/val2017 OUTPUT=/path/to/runs uv run bash run_multiple_inference.sh 1 4 10 20 40 80``
+
+mAP on a sample is higher than on all the images, so do not compare the two directly.
+``inference/compare_runs.py`` compares two runs on the same images and projects the change to the full dataset.
+
+Other tools: ``inference/find_batch_size.py`` (largest batch size for the GPU and expected run time),
+``inference/summarize_runs.py`` (table of many runs on the same images),
+``inference/check_sample_size.py`` (are 500 or 1000 images enough).
+The plan of the re-evaluation with the fixed prompt is in [RUNBOOK.md](RUNBOOK.md).
+
+> **Prompt format.** Prompts must be passed without a trailing newline: ``PaliGemmaProcessor`` appends it.
+> The open class predictions in `assets/predictions/` were made with an extra newline.
+> The closed-set adapter was trained with it, so its prompt keeps it.
+
 ### Closed set mode
 
 1. Update paths in ``configs/paligemma_structured_coco_benchmark.yaml``
@@ -47,6 +68,10 @@ Configure Accelerate (GPUs, bf16 precision): ``accelerate config``
 3. ``uv run training/train.py``
 4. (Optional) ``tensorboard --logdir tb_dir_from_train_config``
 
+
+## Tests
+
+``uv run python -m unittest discover tests``
 
 ## Demos
 
