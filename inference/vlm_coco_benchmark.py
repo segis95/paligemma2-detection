@@ -335,8 +335,8 @@ def main():
     images_ids = sorted({a["image_id"] for a in coco_gt.dataset["annotations"]})
     if args.images_ids:
         wanted = set(json.loads(Path(args.images_ids).read_text()))
-        if wanted - set(images_ids):
-            sys.exit("The list has images without annotations")
+        if wanted - set(coco_gt.getImgIds()):
+            sys.exit("The list has images that are not in COCO val2017")
         images_ids = sorted(wanted)
 
     detector = VLMDetector(args)

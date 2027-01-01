@@ -505,6 +505,12 @@ class PaliGemmaCocoPredictor:
 
         return sorted(i2gt.keys())
 
+    @staticmethod
+    def _parse_all_image_ids(json_annotations: Path | str):
+        """All the 5000 images, also the 48 without annotations."""
+        with open(json_annotations, "r") as f:
+            return sorted(item["id"] for item in json.load(f)["images"])
+
     def _run_config(self):
         """
         Everything that affects predictions. A run is resumed only if it matches.
@@ -602,14 +608,13 @@ class PaliGemmaCocoPredictor:
 
         path_to_images = Path(path_to_images)
         predictions_folder = Path(predictions_folder)
-        annotated_ids = self._parse_valid_image_ids(json_annotations)
 
         if images_ids is None:
-            images_ids = annotated_ids
+            images_ids = self._parse_valid_image_ids(json_annotations)
         images_ids = sorted(set(images_ids))
-        unknown_ids = set(images_ids) - set(annotated_ids)
+        unknown_ids = set(images_ids) - set(self._parse_all_image_ids(json_annotations))
         if unknown_ids:
-            raise ValueError(f"Images without annotations: {sorted(unknown_ids)[:10]}")
+            raise ValueError(f"Images not in COCO val2017: {sorted(unknown_ids)[:10]}")
 
         predictions_folder.mkdir(parents=True, exist_ok=True)
         self._save_or_check_run_config(self._run_config(), predictions_folder)

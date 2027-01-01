@@ -246,8 +246,23 @@ class RunTest(unittest.TestCase):
         self.assertEqual(metrics["images_number"], 2)
         predictions = json.loads((self.output / "all_predictions.json").read_text())
         self.assertEqual({p["image_id"] for p in predictions}, {1, 3})
-        with self.assertRaisesRegex(ValueError, "without annotations"):
+        with self.assertRaisesRegex(ValueError, "not in COCO"):
             self.run_benchmark(make_predictor(), images_ids=[5])
+
+    def test_extension_to_images_without_annotations(self):
+        dataset = json.loads(self.annotations.read_text())
+        dataset["annotations"] = [
+            a for a in dataset["annotations"] if a["image_id"] != 2
+        ]
+        self.annotations.write_text(json.dumps(dataset))
+        metrics = self.run_benchmark(make_predictor())  # only the annotated ones
+        self.assertEqual((metrics["images_number"], metrics["precision"]), (3, 1.0))
+        predictor = make_predictor()
+        metrics = self.run_benchmark(predictor, images_ids=[1, 2, 3, 4])
+        self.assertEqual(predictor.batches, [2])  # only the new image
+        self.assertEqual(metrics["images_number"], 4)
+        self.assertAlmostEqual(metrics["precision"], 3 / 4)  # a box there is an error
+        self.assertEqual(metrics["recall"], 1.0)
 
     def test_failed_images_block_metrics_and_are_resumed(self):
         predictor = make_predictor(batch_size=2)
